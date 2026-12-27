@@ -22,6 +22,15 @@ export interface LockState {
 
 export type UnlockResult = { ok: true; data: Record<string, unknown> } | { ok: false; left: number; wipe: boolean };
 
+export interface RemoteState {
+  enabled: boolean;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  models: string[];
+  error: string | null;
+}
+
 export interface LmxBridge {
   platform: string;
   demo: boolean;
@@ -30,6 +39,8 @@ export interface LmxBridge {
   onEvent(cb: (msg: any) => void): () => void;
   setIcon(dataUrl: string): Promise<boolean>;
   status(): Promise<{ running: boolean; error: string | null } | null>;
+  remoteGet(refresh?: boolean): Promise<RemoteState | null>;
+  remoteSet(patch: Partial<Pick<RemoteState, 'enabled' | 'baseUrl' | 'apiKey' | 'model'>> & { refresh?: boolean }): Promise<RemoteState | null>;
   downloads(): Promise<{ dir: string; items: DlState[] } | null>;
   download(action: 'start' | 'pause' | 'remove', model: string, variant: string): Promise<boolean>;
   chooseModelsDir(): Promise<{ dir: string; error: string | null } | null>;

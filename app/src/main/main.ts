@@ -10,6 +10,7 @@ import { DocResult, readDoc, writeDoc } from './docs';
 import { Downloads, VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
+import { RemoteCfg, RemoteProvider, normalizeBase } from './remote';
 import { PcOverlay } from './pcOverlay';
 import { Vault, runPendingWipe, scheduleWipe, validPin } from './vault';
 import { VideoMaker, VideoToolResult } from './video';
@@ -80,7 +81,13 @@ interface Settings {
   agentSearch?: SearchEngine;
   agentWorkspace?: string;
   maxSpeed?: boolean;
+  remoteEnabled?: boolean;
+  remoteBase?: string;
+  remoteKey?: string;
+  remoteModel?: string;
 }
+
+const DEFAULT_REMOTE_BASE = 'http://127.0.0.1:8099/v1';
 
 function settingsFile(): string {
   return path.join(app.getPath('userData'), 'settings.json');
@@ -307,6 +314,30 @@ function toUI(msg: unknown): void {
   if (win && !win.isDestroyed()) win.webContents.send('lmx:event', msg);
 }
 
+const remote = new RemoteProvider(
+  (m) => toUI(m),
+  (model) => {
+    if (settings.remoteModel === model) return;
+    settings = { ...settings, remoteModel: model };
+    saveSettings(settings);
+  },
+  {
+    readDoc: (file, offset, limit) => readDoc(file, offset, limit),
+    writeDoc: (file, content) => writeDoc(file, content),
+    browser: (args, ctx) => agentBrowser.run(args, ctx),
+    defaultWorkspace,
+  },
+);
+
+function remoteCfg(): RemoteCfg {
+  return {
+    enabled: !!settings.remoteEnabled,
+    baseUrl: normalizeBase(settings.remoteBase ?? DEFAULT_REMOTE_BASE) || DEFAULT_REMOTE_BASE,
+    apiKey: settings.remoteKey ?? '',
+    model: settings.remoteModel ?? '',
+  };
+}
+
 function fromOurUI(frameUrl: string | undefined): boolean {
   return typeof frameUrl === 'string' && frameUrl.startsWith(ORIGIN + '/');
 }
@@ -419,6 +450,7 @@ function speak(voice: string, lines: string[], files: string[]): Promise<Record<
 function startEngine(): void {
   engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(settings.maxSpeed ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
   engine.on('message', (m) => {
+    if (remote.on(remoteCfg()) && m && typeof m === 'object' && (m.type === 'hello' || m.type === 'model_state' || m.type === 'memory')) return;
     if (m && typeof m === 'object') pcOverlay.engineMessage(m);
     if (m && typeof m.id === 'string' && ttsWait.has(m.id)) {
       const w = ttsWait.get(m.id);
@@ -591,6 +623,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!msg || typeof msg !== 'object') return false;
       const type = (msg as { type?: unknown }).type;
       if (typeof type !== 'string' || !ALLOWED.has(type)) return false;
+      if (remote.on(remoteCfg()) && remote.handle(msg as Record<string, unknown>, remoteCfg())) return true;
       if (type === 'image') {
         const im = msg as Record<string, unknown>;
         if (typeof im.out === 'string' && im.out) im.latent_out = latentOf(im.out);
@@ -613,6 +646,43 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
 
     ipcMain.handle('lmx:status', (e) => (fromOurUI(e.senderFrame?.url) ? engineStatus : null));
+
+    ipcMain.handle('lmx:remoteGet', async (e, refresh: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      return remote.state(remoteCfg(), refresh === true);
+    });
+
+    ipcMain.handle('lmx:remoteSet', async (e, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !patch || typeof patch !== 'object') return null;
+      const p = patch as { enabled?: unknown; baseUrl?: unknown; apiKey?: unknown; model?: unknown; refresh?: unknown };
+      const next: Settings = { ...settings };
+      if (typeof p.enabled === 'boolean') next.remoteEnabled = p.enabled;
+      if (typeof p.baseUrl === 'string' && p.baseUrl.length <= 500) next.remoteBase = normalizeBase(p.baseUrl) || DEFAULT_REMOTE_BASE;
+      if (typeof p.apiKey === 'string' && p.apiKey.length <= 1000) next.remoteKey = p.apiKey;
+      if (typeof p.model === 'string' && p.model.length <= 300) next.remoteModel = p.model;
+      const turningOff = !!settings.remoteEnabled && p.enabled === false;
+      const turningOn = !settings.remoteEnabled && p.enabled === true;
+      const endpointChanged = (typeof p.baseUrl === 'string' && normalizeBase(p.baseUrl) !== normalizeBase(settings.remoteBase ?? DEFAULT_REMOTE_BASE)) || (typeof p.apiKey === 'string' && p.apiKey !== (settings.remoteKey ?? ''));
+      settings = next;
+      saveSettings(settings);
+      if (turningOff || endpointChanged) remote.reset();
+      if (turningOn) engine?.send({ type: 'unload' });
+      const refresh = p.refresh === true || typeof p.baseUrl === 'string' || typeof p.apiKey === 'string';
+      let st = await remote.state(remoteCfg(), refresh);
+      // Keep the saved model in sync with what the endpoint actually offers.
+      if (st.models.length && !st.models.includes(settings.remoteModel ?? '')) {
+        const picked = st.models[0];
+        settings = { ...settings, remoteModel: picked };
+        saveSettings(settings);
+        st = { ...st, model: picked };
+      } else if (settings.remoteEnabled && !settings.remoteModel && st.models.length) {
+        const picked = st.models[0];
+        settings = { ...settings, remoteModel: picked };
+        saveSettings(settings);
+        st = { ...st, model: picked };
+      }
+      return st;
+    });
 
     ipcMain.handle('lmx:downloads', async (e) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;

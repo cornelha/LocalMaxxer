@@ -1,4 +1,4 @@
-import { AgentSettings, Bench, HwReport, ModelRec, Plan, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, HwReport, ModelRec, Plan, RemoteState, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, needRam } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { Step, ToolHandlers, agentHistory, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
@@ -327,7 +327,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             if (reload) loadModel(m.id);
             else if (loadNow && loadedId !== m.id && !loading && !active) loadModel(m.id);
           },
-        }, h('span', { class: 'ctl-item-name' }, m.name), h('span', { class: 'ctl-item-sub' }, [v?.label, isLoaded ? 'Loaded' : null, m.turbo ? 'Turbo' : null].filter(Boolean).join(' · ')));
+        }, h('span', { class: 'ctl-item-name' }, m.name), h('span', { class: 'ctl-item-sub' }, [v?.label, isLoaded ? 'Loaded' : null, m.turbo ? 'Turbo' : null, m.plan ? null : 'Endpoint'].filter(Boolean).join(' · ')));
       });
     });
   }
@@ -410,6 +410,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function selectModel(id: string) {
     ctx.modelId = id;
     store.save('model', id);
+    if (id.startsWith('remote:')) {
+      void window.lmx.remoteSet({ model: id.slice('remote:'.length) });
+      if (ctx.plan.models.some((m) => m.id === id && !m.best)) {
+        ctx.plan = { ...ctx.plan, models: ctx.plan.models.map((m) => ({ ...m, best: m.id === id })) };
+        store.save('plan', ctx.plan);
+      }
+    }
     if (current) {
       current.model = id;
       if (current.messages.length) persist();
@@ -1505,7 +1512,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   function reuseOf(s: Stats): string | null {
-    if (!s.prompt_tokens) return null;
+    if (!s.prompt_tokens || !s.prefilled_tokens) return null;
     return `${fmt((100 * Math.min(s.prefilled_tokens, s.prompt_tokens)) / s.prompt_tokens)}% reused`;
   }
 
@@ -1552,6 +1559,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   const SECTIONS: [string, string, string][] = [
     ['model', 'memory', 'Model & memory'],
+    ['connection', 'link', 'OpenAI endpoint'],
     ['models', 'layers', 'Models'],
     ['voice', 'mic', 'Voice'],
     ['agent', 'agent', 'Tools'],
@@ -1575,6 +1583,124 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function setRow(title: string, sub: string | null, control: HTMLElement | null): HTMLElement {
     return h('div', { class: 'set-row' }, h('div', { class: 'set-text' }, h('div', { class: 'set-title' }, title), sub ? h('div', { class: 'set-sub' }, sub) : null), control);
+  }
+
+  async function refreshBackend(): Promise<void> {
+    send({ type: 'hello' });
+    try {
+      const r = await request<{ plan: Plan }>({ type: 'recommend' }, ['plan']);
+      if (r?.plan) {
+        ctx.plan = r.plan;
+        store.save('plan', r.plan);
+      }
+    } catch {
+    }
+    const ms = ctx.plan.models;
+    if (!ms.some((m) => m.id === ctx.modelId)) {
+      const best = ms.find((m) => m.best) ?? ms[0] ?? null;
+      ctx.modelId = best ? best.id : null;
+      if (ctx.modelId) store.save('model', ctx.modelId);
+    }
+    renderControls();
+    renderNav();
+    renderAll();
+    if (view === 'models') renderModels();
+  }
+
+  function connectionSection(): HTMLElement {
+    const card = h('div', { class: 'card set-card' });
+    let cur: RemoteState | null = null;
+    let loading = true;
+    let refreshing = false;
+    const draw = () => {
+      if (!cur) {
+        card.replaceChildren(setRow('OpenAI-compatible endpoint', loading ? 'Checking the endpoint…' : 'Could not read the connection settings.', null));
+        return;
+      }
+      const c = cur;
+      const on = c.enabled;
+      const sw = h('button', {
+        class: `switch ${on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(on), type: 'button',
+        onclick: async () => {
+          const st = await window.lmx.remoteSet({ enabled: !on });
+          if (!st) return;
+          cur = st;
+          draw();
+          toast(!on ? 'Chatting through the endpoint now.' : 'Back on the built-in engine.');
+          void refreshBackend();
+        },
+      }, h('span', { class: 'knob' }));
+      const urlInput = h('input', {
+        class: 'set-input', type: 'text', value: c.baseUrl, placeholder: 'http://127.0.0.1:8099/v1', spellcheck: 'false', autocomplete: 'off',
+        onchange: async (e: Event) => {
+          const v = (e.target as HTMLInputElement).value.trim();
+          const st = await window.lmx.remoteSet({ baseUrl: v });
+          if (!st) return;
+          cur = st;
+          draw();
+          if (on) {
+            toast('Endpoint changed. Reloading the model list…');
+            void refreshBackend();
+          }
+        },
+      });
+      const keyInput = h('input', {
+        class: 'set-input', type: 'password', value: c.apiKey, placeholder: c.apiKey ? '' : '(no key)', autocomplete: 'off',
+        onchange: async (e: Event) => {
+          const v = (e.target as HTMLInputElement).value.trim();
+          const st = await window.lmx.remoteSet({ apiKey: v });
+          if (!st) return;
+          cur = st;
+          draw();
+          if (on) void refreshBackend();
+        },
+      });
+      const list = c.models.length ? c.models : c.model ? [c.model] : [];
+      const modelSel = select(
+        (list.length ? list : ['']).map((id) => ({ value: id, label: id || 'No models found' })),
+        list.includes(c.model) ? c.model : list[0] ?? '',
+        async (v) => {
+          if (!v) return;
+          const st = await window.lmx.remoteSet({ model: v });
+          if (!st) return;
+          cur = st;
+          if (st.enabled) selectModel('remote:' + v);
+        },
+        { cls: 'sel-plain', width: 300, disabled: !list.length },
+      );
+      const status = c.error
+        ? h('div', { class: 'conn-status bad' }, icon('alert', 14), h('span', null, `Not reachable: ${c.error}`))
+        : h('div', { class: 'conn-status' }, icon('check', 14), h('span', null, `${c.models.length} model${c.models.length === 1 ? '' : 's'} on ${c.baseUrl}`));
+      const refreshBtn = h('button', {
+        class: 'btn btn-sm btn-ghost', type: 'button', disabled: refreshing,
+        onclick: async () => {
+          refreshing = true;
+          draw();
+          const st = await window.lmx.remoteGet(true);
+          refreshing = false;
+          if (st) cur = st;
+          draw();
+          if (cur && (cur as RemoteState).enabled) void refreshBackend();
+        },
+      }, icon('refresh', 14), refreshing ? 'Refreshing…' : 'Refresh models');
+      card.replaceChildren(
+        setRow('Use an OpenAI-compatible endpoint', on
+          ? 'On: chat replies come from the endpoint below, and the model picker in the chat box lists that endpoint’s models. Tools (files, commands, web) work through function calling; image, voice, video and the hardware scan still use the built-in engine.'
+          : 'Off: chat runs on LocalMaxxer’s own engine. Turn this on to chat with models served by llama-swap, llama.cpp, LM Studio or any OpenAI-compatible endpoint instead.', sw),
+        setRow('Endpoint URL', 'Base URL of the OpenAI-compatible API. “/v1” is added when missing.', urlInput),
+        setRow('API key', 'Sent as “Authorization: Bearer …”. Leave empty when the endpoint needs no key.', keyInput),
+        setRow('Model', list.length ? 'Also selectable any time from the model chip under the message box.' : c.error ? 'No models could be listed from the endpoint.' : 'The endpoint lists no models.', modelSel),
+        status,
+        setRow(on ? 'Changes to the URL, key or model apply to the chat right away.' : 'Turn the switch on to use these models in chat.', null, refreshBtn),
+      );
+    };
+    draw();
+    void window.lmx.remoteGet(false).then((st) => {
+      loading = false;
+      if (st) cur = st;
+      draw();
+    });
+    return card;
   }
 
   function renderModels() {
@@ -1710,6 +1836,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             }, { cls: 'sel-plain' })),
         ),
       ),
+      sec('connection', 'link', 'OpenAI endpoint', connectionSection()),
       sec('models', 'layers', 'Models',
         ...tiers(),
       ),
@@ -2199,8 +2326,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         store.save('model', q.id);
       }
     }
-    if (isVideoChat() && m.tools === false) {
-      toast(`${short(m)} cannot make videos. Switch to Qwen 4 in the model picker.`);
+    if (isVideoChat() && (m.tools === false || m.id.startsWith('remote:'))) {
+      toast(m.id.startsWith('remote:') ? 'Videos need LocalMaxxer’s built-in engine. Switch to Qwen 4 in the model picker.' : `${short(m)} cannot make videos. Switch to Qwen 4 in the model picker.`);
       return;
     }
     if (isVideoChat() && !current) {
@@ -2862,7 +2989,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         h('div', { class: 'ctx-pop-text' },
           h('div', { class: 'ctx-pop-big' }, `${fmt(used)} / ${fmt(total)} tokens`),
           h('div', { class: 'ctx-pop-sub' }, `${fmt(Math.max(0, total - used))} tokens left in this chat`),
-          last ? h('div', { class: 'ctx-pop-sub' }, `Last reply reused ${fmt((100 * (last.prefilled_tokens ?? 0)) / Math.max(1, last.prompt_tokens))}% from cache`) : null,
+          last && last.prefilled_tokens ? h('div', { class: 'ctx-pop-sub' }, `Last reply reused ${fmt((100 * last.prefilled_tokens) / Math.max(1, last.prompt_tokens))}% from cache`) : null,
         ),
       ),
       h('div', { class: 'ctx-pop-note' }, current?.summary ? 'This chat was compacted before. The summary carries over.' : 'When a chat gets long, compacting turns older messages into a short summary so you can keep going.'),

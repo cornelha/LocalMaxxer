@@ -596,6 +596,12 @@ button:active:not(:disabled), .chip:active:not(:disabled) { transform: scale(0.9
 .set-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; overflow-wrap: anywhere; }
 .set-note { display: flex; align-items: flex-start; gap: 8px; padding: 10px 0 14px; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line); }
 .set-note .icon { margin-top: 2px; flex: none; }
+.set-input { width: 300px; max-width: 52%; height: 32px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--bg); color: var(--text); font-size: 13px; font-family: inherit; outline: none; }
+.set-input:focus { border-color: rgba(238, 106, 31, 0.6); box-shadow: 0 0 0 3px rgba(238, 106, 31, 0.15); }
+.set-input::placeholder { color: var(--muted); }
+.conn-status { display: flex; align-items: flex-start; gap: 7px; padding: 11px 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.conn-status .icon { flex: none; margin-top: 1px; color: var(--accent-text); }
+.conn-status.bad, .conn-status.bad .icon { color: var(--bad); }
 .mem-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; padding: 14px 0; }
 .mem-row { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .mem-top { display: flex; align-items: baseline; gap: 6px; }
